@@ -11,12 +11,12 @@ preview_urls = true
 pattern = "daily-gold.tyler4400.com"
 custom_domain = true
 
-# Workers Observability：日志与追踪全量采集（本站流量低）。
-# 仅 [observability] enabled 只开日志；追踪需单独打开 traces.enabled。
+# Workers Observability：日志与追踪全量采集（本站流量低），开启 query string 脱敏防止令牌泄露。
 # 说明见 https://developers.cloudflare.com/workers/observability/
 [observability]
 enabled = true
 head_sampling_rate = 1
+redact_query_string = true
 
 [observability.logs]
 enabled = true
@@ -33,6 +33,15 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = ["/healthz", "/api", "/api/*"]
 
+[vars]
+PUBLIC_BASE_URL = "https://daily-gold.tyler4400.com"
+MAIL_FROM = "每日金价 <notification@gold-price.tyler4400.com>"
+TURNSTILE_SITE_KEY = "0x4AAAAAAG9kgiihUKKnUE0t"
+TURNSTILE_ALLOWED_HOSTNAMES = "daily-gold.tyler4400.com,gold-price.tyler4400g.workers.dev"
+EMAIL_DELIVERY_ENABLED = "true"
+DAILY_EMAIL_BUDGET_AUTH = "15"
+DAILY_EMAIL_BUDGET_ALERT = "75"
+
 # 生产 D1 已创建；database_id 是资源标识不是密钥。env.local 仍使用全零占位 ID。
 [[d1_databases]]
 binding = "DB"
@@ -40,9 +49,54 @@ database_name = "gold-price"
 database_id = "752f61f4-2098-41c4-819e-eff502c4ceda"
 migrations_dir = "migrations"
 
+# 限流绑定：生产与本地/预览使用独立 namespace_id，避免跨环境共享计数桶。
+[[ratelimits]]
+name = "SUBSCRIBE_LIMITER"
+namespace_id = "2001"
+simple = { limit = 5, period = 60 }
+
+[[ratelimits]]
+name = "ALERT_ACTION_LIMITER"
+namespace_id = "2002"
+simple = { limit = 20, period = 60 }
+
+# 到价提醒异步队列：主队列按低并发慢速消费，防止触发 Resend 速率限制与 D1 Free 查询上限。
+[[queues.producers]]
+binding = "ALERT_QUEUE"
+queue = "gold-price-alerts"
+
+[[queues.consumers]]
+queue = "gold-price-alerts"
+max_batch_size = 2
+max_batch_timeout = 5
+max_retries = 3
+max_concurrency = 1
+dead_letter_queue = "gold-price-alerts-dlq"
+
+[[queues.consumers]]
+queue = "gold-price-alerts-dlq"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 1
+
+# 每 10 分钟扫描遗漏入队或租约过期的提醒任务，并清理已跨日任务。
+[triggers]
+crons = ["*/10 * * * *"]
+
 # D1 绑定不会继承到命名环境；本地使用独立、非远端的占位 ID。
 [env.local]
 name = "gold-price-local"
+routes = []
+
+[env.local.vars]
+PUBLIC_BASE_URL = "http://127.0.0.1:8787"
+MAIL_FROM = "每日金价 <notification@gold-price.tyler4400.com>"
+TURNSTILE_SITE_KEY = "1x00000000000000000000AA"
+TURNSTILE_ALLOWED_HOSTNAMES = ""
+TURNSTILE_TEST_MODE = "true"
+EMAIL_DELIVERY_ENABLED = "false"
+DAILY_EMAIL_BUDGET_AUTH = "15"
+DAILY_EMAIL_BUDGET_ALERT = "75"
 
 [[env.local.d1_databases]]
 binding = "DB"
@@ -50,28 +104,75 @@ database_name = "gold-price-local"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
+[[env.local.ratelimits]]
+name = "SUBSCRIBE_LIMITER"
+namespace_id = "2101"
+simple = { limit = 5, period = 60 }
+
+[[env.local.ratelimits]]
+name = "ALERT_ACTION_LIMITER"
+namespace_id = "2102"
+simple = { limit = 20, period = 60 }
+
+[[env.local.queues.producers]]
+binding = "ALERT_QUEUE"
+queue = "gold-price-alerts-local"
+
+[[env.local.queues.consumers]]
+queue = "gold-price-alerts-local"
+max_batch_size = 2
+max_batch_timeout = 5
+max_retries = 3
+max_concurrency = 1
+dead_letter_queue = "gold-price-alerts-local-dlq"
+
+[[env.local.queues.consumers]]
+queue = "gold-price-alerts-local-dlq"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 1
+
+[env.local.triggers]
+crons = []
+
 [env.local.assets]
 directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = ["/healthz", "/api", "/api/*"]
 
-# 分支预览与生产共用 D1。D1 绑定不会自动继承到 [previews]，必须显式声明，否则预览构建会失败。
+# 分支预览使用共享测试 D1（独立迁移表名防与 lab_migrations 冲突），并关闭真发信、不挂 Queue/Cron。
 [[previews.d1_databases]]
 binding = "DB"
-database_name = "gold-price"
-database_id = "752f61f4-2098-41c4-819e-eff502c4ceda"
+database_name = "test"
+database_id = "097221cc-00ac-4331-abbf-111bdb39f844"
 migrations_dir = "migrations"
+migrations_table = "gold_price_migrations"
 
-[previews.assets]
-directory = "./dist"
-binding = "ASSETS"
-not_found_handling = "single-page-application"
-run_worker_first = ["/healthz", "/api", "/api/*"]
+[previews.vars]
+PUBLIC_BASE_URL = ""
+MAIL_FROM = "每日金价 <notification@gold-price.tyler4400.com>"
+TURNSTILE_SITE_KEY = "1x00000000000000000000AA"
+TURNSTILE_ALLOWED_HOSTNAMES = ""
+TURNSTILE_TEST_MODE = "true"
+EMAIL_DELIVERY_ENABLED = "false"
+DAILY_EMAIL_BUDGET_AUTH = "15"
+DAILY_EMAIL_BUDGET_ALERT = "75"
+
+[[previews.ratelimits]]
+name = "SUBSCRIBE_LIMITER"
+namespace_id = "2201"
+simple = { limit = 5, period = 60 }
+
+[[previews.ratelimits]]
+name = "ALERT_ACTION_LIMITER"
+namespace_id = "2202"
+simple = { limit = 20, period = 60 }
 
 [previews.observability]
 enabled = true
 head_sampling_rate = 1
+redact_query_string = true
 
 [previews.observability.logs]
 enabled = true

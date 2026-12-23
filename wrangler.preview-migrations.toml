@@ -1,0 +1,11 @@
+name = "gold-price-preview-migrations"
+compatibility_date = "2026-09-09"
+
+# 专用于向分支预览共享测试库 test 应用本仓库迁移；使用独立跟踪表避免与同库其他项目冲突。
+# 用法：pnpm exec wrangler d1 migrations apply PREVIEW_DB --remote --config wrangler.preview-migrations.toml
+[[d1_databases]]
+binding = "PREVIEW_DB"
+database_name = "test"
+database_id = "097221cc-00ac-4331-abbf-111bdb39f844"
+migrations_dir = "migrations"
+migrations_table = "gold_price_migrations"

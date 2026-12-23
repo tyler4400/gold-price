@@ -21,7 +21,7 @@ Git 集成已连接到 `tyler4400/gold-price`，生产分支为 `main`。配置�
 
 合并到 `main` 会触发生产构建；其它分支的 push 只更新 Preview，不影响线上。不要新增 GitHub Actions 部署 workflow。构建使用的是已有账号级 Workers Builds token（与 one-ip 共用），不是仓库 secret。
 
-`wrangler.toml` 的 `[[previews.d1_databases]]` 与生产共用 D1 `gold-price`（D1 绑定不会自动继承到 `[previews]`，必须显式声明，否则预览构建会失败）。预览构建跑 `npx wrangler preview`，不影响 `main` 上的 `npx wrangler deploy`。
+`wrangler.toml` 的 `[[previews.d1_databases]]` 指向共享测试 D1 `test`（`migrations_table = "gold_price_migrations"`），并与生产隔离（D1 绑定不会自动继承到 `[previews]`，必须显式声明）。预览环境显式设置 `EMAIL_DELIVERY_ENABLED = "false"`，不挂 Queue/Cron、不配生产邮件或签名密钥，行情只读接口正常可用，提醒写接口优雅返回 503。预览构建跑 `npx wrangler preview`，不影响 `main` 上的 `npx wrangler deploy`。
 
 构建命令会执行 `pnpm typecheck && vite build`，产物在 `dist/`。Wrangler 按 `wrangler.toml` 的 `[assets]` 把静态资源和 Worker API 一起发布。本地校验可用：
 
@@ -40,13 +40,17 @@ pnpm build
 
 D1 database ID 是资源标识，不是鉴权密钥。任何情况下都不能把 token 写入 `wrangler.toml`。
 
-初始迁移 `0001_initial.sql` 已在远端应用，并由 Wrangler 的 `d1_migrations` 表跟踪。后续新增 `migrations/` 中的 SQL 后，在可信环境对生产库执行：
+初始迁移 `0001_initial.sql` 已在远端生产库应用，并由 Wrangler 的 `d1_migrations` 表跟踪。后续新增 `migrations/` 中的 SQL（如 `0002_alert_delivery.sql`）后，在可信环境分别对生产库与预览测试库执行：
 
 ```bash
+# 1) 生产库 gold-price（必须先于合并部署执行）
 pnpm exec wrangler d1 migrations apply DB --remote
+
+# 2) 分支预览共享测试库 test（使用独立配置与独立跟踪表 gold_price_migrations，不干扰同库其它表）
+pnpm exec wrangler d1 migrations apply PREVIEW_DB --remote --config wrangler.preview-migrations.toml
 ```
 
-确认目标是生产数据库再执行。`pnpm db:migrate:local` 只改本地库。命令说明见 [Wrangler D1 文档](https://developers.cloudflare.com/workers/wrangler/commands/d1/)。
+确认目标数据库再执行。`pnpm db:migrate:local` 只改本地 `.wrangler/` 库；`[env.local.triggers]` 已显式设置 `crons = []`，避免继承顶层 Cron。命令说明见 [Wrangler D1 文档](https://developers.cloudflare.com/workers/wrangler/commands/d1/) 与 [Workers Previews D1 迁移说明](https://developers.cloudflare.com/workers/previews/resources/#d1-migrations)。
 
 ## 3. Worker 与 GitHub secrets
 
@@ -113,3 +117,39 @@ Keepalive 使用 GitHub 自动提供的工作流 token，通过 `github.rest.act
 **这不能保证 100% 自动自愈。** 公开仓库连续约 60 天没有仓库活动时，GitHub 会停用 scheduled workflows，Keepalive 自身也可能被停用。它只能在自身仍能运行时恢复其它因不活跃停用的 workflow，不能将 API 调用或定时运行视为一定重置不活跃计时。详见 [GitHub 停用说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows)。
 
 维护者仍应每月检查最近成功运行时间和最新数据日期。若 Keepalive 也被停，在 Actions 页面选择该 workflow 并点 **Enable workflow**，再手动运行 Keepalive 与 Scrape；也可先做一次真实仓库活动，检查并启用仍被停用的 workflow 后手动触发。仅浏览 Actions 页面不保证恢复调度，不使用空 commit 或虚假数据文件保活。
+
+## 7. 到价邮件提醒上线配置顺序
+
+> ⚠️ **上线顺序务必先迁移再合码部署**：`main` 合并后 Workers Builds 会立即执行 `npx wrangler deploy`；如果生产库尚未跑完 `0002_alert_delivery.sql` 而 `EMAIL_DELIVERY_ENABLED = "true"` 已生效，`POST /api/ingest` 的同事务 Outbox SQL 会报错。
+
+### 7.1 已创建的 Cloudflare 基础设施
+- Queues：`gold-price-alerts`（主队列，低并发慢速消费）与 `gold-price-alerts-dlq`（死信队列）
+- Turnstile Widget：`gold-price`（Managed，已绑定 `daily-gold.tyler4400.com` 与 `gold-price.tyler4400g.workers.dev`，Site Key 已写入 `wrangler.toml`）
+
+### 7.2 维护者按序执行的线上准备
+1. **在 Resend 控制台添加并验证子域名 `gold-price.tyler4400.com`**（与顶级域名 `tyler4400.com` 隔离信誉）：
+   - 按 Resend 提示在 Cloudflare DNS 添加 `send.gold-price.tyler4400.com`（MX/SPF，CNAME 须灰云 `DNS Only`）与 `resend._domainkey.gold-price.tyler4400.com`（DKIM TXT）；
+   - **切勿开启 Resend Receiving / Inbound**，并保持**关闭 Open/Click Tracking**；
+   - 建议在 Cloudflare DNS 追加 `_dmarc.gold-price.tyler4400.com` TXT：`v=DMARC1; p=none;`；
+   - 创建仅限 `gold-price.tyler4400.com` 且权限为 **Sending access** 的 API Key；
+   - 在 Resend → Webhooks 创建 Endpoint：`https://daily-gold.tyler4400.com/api/webhooks/resend`，勾选 `email.sent`、`email.delivered`、`email.delivery_delayed`、`email.bounced`、`email.complained`、`email.failed`、`email.suppressed`，复制 Signing Secret（`whsec_...`）。
+2. **先执行远端 D1 迁移**（生产库 `gold-price` 与预览用测试库 `test` 分开执行，**生产库 `0002_alert_delivery.sql` 必须在合并到 `main` 前完成**）：
+   ```bash
+   # 生产库 gold-price
+   pnpm exec wrangler d1 migrations apply DB --remote
+
+   # 预览共享测试库 test（使用 wrangler.preview-migrations.toml 与 gold_price_migrations，不干扰同库 lab_* 表）
+   pnpm exec wrangler d1 migrations apply PREVIEW_DB --remote --config wrangler.preview-migrations.toml
+   ```
+3. **写入生产 Worker Secrets**（仅在交互提示中输入值，绝不提交到仓库）：
+   ```bash
+   pnpm exec wrangler secret put SIGNING_SECRET         # 32+ 字节高强度随机串（如 openssl rand -base64 32）
+   pnpm exec wrangler secret put RESEND_API_KEY         # Resend 发送专用 API Key
+   pnpm exec wrangler secret put RESEND_WEBHOOK_SECRET  # Resend Webhook Signing Secret (whsec_...)
+   pnpm exec wrangler secret put TURNSTILE_SECRET_KEY   # CF Turnstile Widget 'gold-price' 的 Secret Key
+   pnpm exec wrangler secret put ADMIN_TOKEN            # 独立于 INGEST_TOKEN 的管理接口密钥
+   ```
+4. **合并至 `main` 触发 Workers Builds 部署并验收**：
+   - `GET https://daily-gold.tyler4400.com/api/alerts/config` 应返回 `enabled: true` 与对应 `turnstile_site_key`；
+   - 用自己邮箱走通「首页订阅 → 查收确认邮件 → `/alert/confirm` 激活 → `/alert/manage` 改阈值 → 手动/触发提醒 → RFC 8058 或退订页退订」；**RFC 8058 最终验收务必在收件箱查看原始邮件源码**，确认有效 `DKIM-Signature` 的 `h=` 字段覆盖了 `List-Unsubscribe` 与 `List-Unsubscribe-Post`；
+   - `GET https://daily-gold.tyler4400.com/api/admin/alerts/stats`（带 `Authorization: Bearer <ADMIN_TOKEN>`）核对聚合计数与双桶预算（默认 `auth: 15`、`alert: 75`，合计 90 封/UTC 日）。

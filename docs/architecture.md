@@ -2,38 +2,42 @@
 
 ## 文档状态与边界
 
-本文记录已确定的目标架构。阶段①交付前端壳与配置；阶段②已实现本机 adapters、抓取脚本、上报客户端及离线单测；阶段③已实现三表 SQL 迁移、本地 D1、Worker 查询与鉴权 ingest API，并通过 Vitest + Miniflare 测试。阶段④已实现前端行情与本地 CVM 预览快照，阶段⑤已实现定时抓取、手动补跑、API 保活与 CI；订阅者/提醒规则仅建表，不实现订阅 API、邮箱验证或发信。
+本文记录当前已实现的系统架构。阶段①交付前端壳与配置；阶段②实现本机 adapters、抓取脚本、上报客户端及离线单测；阶段③实现初始三表 SQL 迁移、本地 D1、Worker 行情查询与鉴权 ingest API；阶段④实现前端行情与 CVM 只读预览快照；阶段⑤实现每日 6 次定时抓取、手动补跑、API 保活与 CI；阶段⑥实现 `0002_alert_delivery.sql` 迁移、双确认到价提醒订阅、跨设备 Magic Link 管理、RFC 8058 一键退订、Transactional Outbox + Cloudflare Queues + Cron 恢复投递、UTC 每日双桶预算、Resend 原生 `fetch` 发信与 Svix Webhook 状态对账。
 
 ## 数据流
 
 ```mermaid
 flowchart TD
-    Schedule["GitHub Actions schedule<br/>01:30 / 08:00 UTC 每日<br/>北京时间 09:30 / 16:00"] --> Job["抓取脚本：每源独立 adapter"]
+    Schedule["GitHub Actions schedule<br/>每日 6 次（UTC 01:30–09:30）<br/>北京时间 09:30–17:30"] --> Job["抓取脚本：每源独立 adapter"]
     Manual["workflow_dispatch 手动补跑"] --> Job
     Sources["新浪 / 中国黄金 / 六福 / 周生生<br/>huangjinjiage.cn 品牌备用页"] --> Job
-    GHSecret["GitHub Secrets: INGEST_URL / INGEST_TOKEN<br/>映射 WORKER_BASE_URL / INGEST_TOKEN"] --> Job
-    Job -->|"HTTPS POST /api/ingest<br/>Authorization: Bearer &lt;INGEST_TOKEN&gt;"| Worker["Cloudflare Worker<br/>静态资源 + API"]
-    WorkerSecret["Worker secret: INGEST_TOKEN<br/>通过 env.INGEST_TOKEN 读取"] --> Worker
-    Worker -->|"按 date + item_key upsert"| D1[("D1<br/>daily_prices<br/>subscribers / alert_rules 后续启用")]
-    Page["浏览器 React 页面"] -->|"打开时 GET /api/latest<br/>GET /api/history"| Worker
-    Worker -->|"前端静态资源 / JSON"| Page
+    GHSecret["GitHub Secrets: INGEST_URL / INGEST_TOKEN"] --> Job
+    Job -->|"HTTPS POST /api/ingest"| Worker["Cloudflare Worker<br/>静态资源 + 行情/提醒/Webhook/Admin API"]
+    Worker -->|"同事务 D1 batch：<br/>daily_prices upsert + Outbox INSERT"| D1[("D1（6 张表）<br/>daily_prices / subscribers / alert_rules<br/>email_messages / email_daily_budget / webhook_events")]
+    Worker -->|"ctx.waitUntil 入队"| Queue["Cloudflare Queue<br/>gold-price-alerts (+ DLQ)"]
+    Cron["Worker Cron<br/>*/10 * * * * 恢复租约/补队/对账"] --> Worker
+    Queue -->|"低并发租约消费"| Worker
+    Worker -->|"原生 fetch + Idempotency-Key"| Resend["Resend API<br/>notification@gold-price.tyler4400.com"]
+    Resend -->|"Svix 验签 POST /api/webhooks/resend"| Worker
+    Page["浏览器 React 行情页 & /alert/* 落地页"] -->|"同源 HTTPS API + Turnstile"| Worker
     D1 --> Worker
 ```
 
-抓取任务只负责拉取、校验、归一化、上报；Worker 校验鉴权和请求后写入 D1。数据不 commit 回仓库，不依赖静态 JSON 文件更新网站。Worker 托管 Vite `dist/`，浏览器与 API 同源。
+抓取任务只负责拉取、校验、归一化、上报；Worker 校验鉴权和请求后在同一 D1 事务中写入 `daily_prices` 并为命中规则写入 `email_messages` Outbox，再经异步 Queue + Cron 投递至 Resend。数据不 commit 回仓库，Worker 托管 Vite `dist/`，浏览器与 API 同源。
 
 ### 目录与运行边界
 
-- `src/`：React 行情前端。阶段④通过同源 latest/history API 展示真实数据，ECharts 按需加载；不包含伪造金价。
+- `src/`：React 行情前端、原生 `<dialog>` 提醒弹窗（`price-alert-modal.tsx`、`turnstile-widget.tsx`）及轻量级 `/alert/*` 独立落地页（`alert-pages.tsx`），ECharts 按需加载；不包含伪造金价。
 - `scripts/preview-snapshot.ts`：仅供 CVM 静态预览，GET 本地 Worker 导出 45 份 JSON，默认 `preview-api/` 已忽略；不参与正常 Worker 数据流，不替代阶段⑤调度。
-- `ingest/adapters/`：阶段②实现每个来源的独立 adapter；共同输出下述标准记录。
-- `worker/`：已实现 `/healthz`、静态资源和 latest/history/ingest API；未知 API 返回统一 JSON 404。
-- `migrations/0001_initial.sql`：阶段③三表迁移及索引/约束。
-- `.github/workflows/`：阶段⑤已实现 `scrape.yml` 定时抓取/手动补跑、`keepalive.yml` API 保活、`ci.yml` 质量检查。
+- `ingest/adapters/`：每个来源的独立 adapter；共同输出标准六字段记录。
+- `worker/`：零框架原生 TypeScript Worker，包含入口路由与行情 API（`index.ts`、`validation.ts`）、提醒订阅与落地页 API（`subscriptions.ts`、`alert-validation.ts`）、Transactional Outbox / Queue / Cron 状态机（`alerts.ts`、`budget.ts`）、Resend 原生 `fetch` 发信与固定版本模板（`mailer.ts`、`templates.ts`）、Svix Webhook 对账（`webhook.ts`）、HMAC/摘要原语（`crypto.ts`）、Turnstile 与限流（`abuse.ts`）、能力就绪检查（`env.ts`）及最小 Admin 端点（`admin.ts`）。未知 `/api/*` 返回统一 JSON 404。
+- `migrations/`：`0001_initial.sql`（基础三表）与 `0002_alert_delivery.sql`（提醒投递扩展字段与 `email_messages`、`email_daily_budget`、`webhook_events`）。
+- `wrangler.toml` / `wrangler.preview-migrations.toml`：顶层为生产环境（正式 D1、Queue、Cron、自定义域名）；`[env.local]` 绑定全零占位本地 D1 与显式 `crons = []`；`[previews]` 绑定共享测试库 `test`（`gold_price_migrations`）并显式关闭发信；`wrangler.preview-migrations.toml` 专用于向 Preview `test` 库执行远端迁移。
+- `.github/workflows/`：`scrape.yml` 定时抓取/手动补跑、`keepalive.yml` API 保活、`ci.yml` 质量检查。
 
-`wrangler.toml` 中正式环境保留 `DB` 绑定和 `YOUR_D1_DATABASE_ID`。`local` 命名环境同时绑定 `ASSETS` 和 `DB`，用全零占位 ID 运行本地 D1；`pnpm db:migrate:local` 和 `pnpm worker:dev` 共享 `.wrangler/` 下的数据库。静态资源路由配置参考 [Cloudflare Assets 配置说明](https://developers.cloudflare.com/workers/static-assets/binding/)；`/api`、`/api/*`、`/healthz` 先交给 Worker，避免未实现的 API 被 SPA HTML 掩盖。
+静态资源路由配置参考 [Cloudflare Assets 配置说明](https://developers.cloudflare.com/workers/static-assets/binding/)；`/api`、`/api/*`、`/healthz` 先交给 Worker，避免 API 被 SPA HTML 掩盖；SPA HTML 响应由 Worker 与 `public/_headers` 双重附加 `Referrer-Policy: no-referrer`。
 
-## 数据模型（阶段③已建表）
+## 数据模型（阶段③ + 阶段⑥，共六张表）
 
 ### daily_prices
 
@@ -50,36 +54,49 @@ flowchart TD
 
 日期优先使用来源明确给出的有效报价日期；无日期时使用抓取时刻的北京时间日期，并在来源说明中交代该限制。源上明确的旧日期不得改成当天。周末、节假日和失败日期允许缺失，不填零、不补造历史。页面显示数据日期，不能拿 `fetched_at` 冒充报价日期。REAL 不用于交易结算；涨跌和阈值比较时统一转为整数分后计算，避免浮点尾差。
 
-### subscribers（预留，v1 不提供订阅操作或发信）
+### subscribers（阶段⑥扩展）
 
-| 字段                       | 类型 / 约束    | 含义                                                |
-| -------------------------- | ------------------ | --------------------------------------------------- |
-| `id`                       | TEXT，主键         | 随机订阅者标识                                      |
-| `email`                    | TEXT，必填         | 邮箱地址，属于个人信息，不进入公开 API 或日志       |
-| `email_normalized`         | TEXT，唯一         | 规范化后的查重值；不擅自删除邮箱中的 `+` 后缀或点号 |
-| `status`                   | TEXT               | `pending` / `active` / `unsubscribed`               |
-| `verified_at`              | TEXT，可空         | 邮箱验证成功时间；空值表示未验证                    |
-| `verification_token_hash`  | TEXT，可空         | 后续验证凭据的哈希，绝不保存明文验证码/token        |
-| `verification_expires_at`  | TEXT，可空         | 验证凭据有效期                                      |
-| `created_at`、`updated_at` | TEXT，UTC ISO 8601 | 创建与更新时间                                      |
+| 字段                                              | 类型 / 约束          | 含义                                                            |
+| ------------------------------------------------- | -------------------- | --------------------------------------------------------------- |
+| `id`                                              | TEXT，主键           | 随机订阅者标识                                                  |
+| `email`                                           | TEXT，必填           | 邮箱地址，属于个人信息，不进入公开 API、Admin 统计或日志        |
+| `email_normalized`                                | TEXT，唯一           | 规范化小写查重值；完整保留 `+` 后缀与点号                       |
+| `status`                                          | TEXT                 | `pending` / `active` / `unsubscribed`                           |
+| `verified_at`                                     | TEXT，可空           | 邮箱验证成功时间；空值表示未验证                                |
+| `verification_token_hash`                         | TEXT，可空           | 确认 Token 的 SHA-256 哈希，绝不保存明文凭据                    |
+| `verification_expires_at`                         | TEXT，可空           | 确认凭据有效期（24 小时）                                       |
+| `subscription_version`                            | INTEGER，默认 1      | 版本号；确认、退订、永久停发时递增，立即作废旧管理/退订链接     |
+| `suppressed_reason`                               | TEXT，可空           | `bounced` / `complained` / `suppressed`，非空时禁止再次发信     |
+| `transient_bounce_count` / `last_delivered_event_at` / `last_transient_bounce_at` | INTEGER / TEXT / TEXT | 基于保留的当前版本已应用事件时间戳无序重算的连续临时退信计数（同时间戳送达打断计数；30 天清理保留仍参与活跃连续退信的记录），达 3 次自动暂停规则（`alert_rules.auto_paused_reason = 'transient_bounce'`），仅在真实 `email.delivered` 使计数回落至 `< 3` 时自动恢复因退信暂停的规则并在同批补偿建单 |
+| `last_auth_mail_at` / `last_auth_message_id` / `auth_mail_day` / `auth_mail_day_count` | TEXT / TEXT / TEXT / INTEGER | 120 秒防轰炸冷却、绑定当前冷却的消息 ID 与每邮箱 UTC 日最多 5 封认证邮件限额（含跨 UTC 日重试同步校验与确认未消费回退） |
+| `created_at`、`updated_at`                        | TEXT，UTC ISO 8601   | 创建与更新时间                                                  |
 
-### alert_rules（预留，阶段③只建表）
+### alert_rules（阶段⑥扩展）
 
-| 字段                         | 类型 / 约束             | 含义                                                    |
+| 字段                         | 类型 / 约束                 | 含义                                                    |
 | ---------------------------- | --------------------------- | ------------------------------------------------------- |
 | `id`                         | TEXT，主键                  | 规则标识                                                |
 | `subscriber_id`              | TEXT，外键 → subscribers.id | 规则归属                                                |
 | `item_key`                   | TEXT，固定 `sge_au9999`     | v1 仅盯上金所基础金价 Au99.99                           |
 | `lower_price`、`upper_price` | REAL，可空                  | 下限 / 上限，至少填一项，均为正数；同时填时下限小于上限 |
-| `enabled`                    | INTEGER，0/1                | 用户是否启用规则                                        |
+| `enabled` / `auto_paused_reason` | INTEGER / TEXT          | 用户启停状态与临时退信自动暂停标记（用户主动保存后清空） |
+| `rule_version`               | INTEGER，默认 1             | 每次编辑阈值或启停状态递增，隔离新旧版本 Outbox 任务    |
 | `last_notified_date`         | TEXT，可空，`YYYY-MM-DD`    | 北京时间最近成功通知日，防止当天重复通知                |
 | `created_at`、`updated_at`   | TEXT，UTC ISO 8601          | 创建与更新时间                                          |
 
-唯一约束 (`subscriber_id`, `item_key`)：一名用户对该数据项的一条规则同时容纳上下限。命中条件为严格 `< lower_price` 或 `> upper_price`，等于阈值不命中；未验证、已退订或禁用不发送。同一天最多一封，即使早晚重复命中或同时修改规则。跨设备从 D1 读取规则，不能依赖 localStorage 保存规则。
+### email_messages（Transactional Outbox + 邮件账本）
 
-邮件接入时还需设计认证、退订、限流、原子发送占位与失败重试/幂等投递；单靠 `last_notified_date` 不能避免并发发送，不能在发信失败时误记成功。服务商选定后再定投递幂等键和状态表，本阶段不写实现。
+- 记录全部 `confirm`、`manage`、`alert` 邮件；提醒主键格式 `alert/<rule_id>/<notification_date>/v<sub_ver>-<rule_ver>`，确认邮件主键格式 `confirm/<token_hash前24位>`，管理邮件主键格式 `manage/<uuid>`，每个条目附带独立 `tag_id` 作为 Resend `msg_id` Tag 实现提前到达 Webhook 关联。
+- `payload_json` 冻结发信所需完整渲染输入（`templateVersion`、`mailFrom`、`publicBaseUrl`、报价与阈值快照，拒绝非整数或未知 `templateVersion`），`unsubscribe_issued_at_ms` 在最终预算门闸提交后冻结发送时间戳并附 60 秒发送准备容差与 24 小时同日重试余量（保证首发与同日模糊重试自实际发信起均严格满足完整 90 天有效，首发耗时超 55 秒自动重冻且模糊重试逐字节一致），`signing_key_fp` 冻结首次提交所用签名密钥指纹（全链路统一去除密钥首尾空白，支持可选 `SIGNING_SECRET_PREVIOUS` 轮换兼容窗口；确认未消费的 429 释放后同步清空指纹与签发时间，密钥不可复现时停止主动重试），避免 Resend `409 invalid_idempotent_request`。
+- `provider_attempted`（0/1）显式区分「尚未向 Resend 提交」与「已提交或结果未知（如响应超时）」：部分唯一索引 `email_messages_active_alert_idx` 覆盖全部 `dispatch_status IN ('pending', 'sending', 'accepted')` 以及**全部 `provider_attempted = 1` 的记录**，确保未知结果任务绝不会在进入 `failed`/`dead_letter`/`cancelled`/`budget_exhausted` 后释放同日占位，并保证迟到的接受证明 Webhook 可安全转入 `accepted` 不触发唯一索引冲突。
+- `budget_reserved`（0/1）、`budget_utc_day`、`budget_refunded`（0/1）与 `exhausted_utc_day` 严格分离：仅真正递增过 `email_daily_budget.used` 的任务置 `budget_reserved = 1`，明确未消费时的失败/取消终态与预算退款/冷却释放在同一 D1 `batch()` 内原子提交。
 
-## API 契约（阶段③已实现）
+### email_daily_budget 与 webhook_events
+
+- `email_daily_budget`：按 `(utc_day, bucket)` 原子条件递增 `used`，拆分 `auth`（硬上限 15/UTC 日）与 `alert`（硬上限 75/UTC 日），合计 90 封/UTC 日硬上限（环境变量解析强制钳位不超过 15/75）。
+- `webhook_events`：以 `svix_id` 为主键幂等去重，保存 `event_type`、`bounce_type`、`email_id`、`tag_id`、`applied`（0/1）与 `applied_token`，确保实时处理、接受后对账与 Cron 补偿扫描共用同一原子状态跃迁；接受后同步对账复用已知邮件元数据、优先处理永久停发事件并限制单次最多 3 条（剩余交由 Cron），Cron 补偿扫描直接 `JOIN email_messages`、永久停发事件优先且不设年龄截断（每次最多 10 条，严守 D1 Free 50 次查询/调用上限）；同时全部 Alert/Auth 资格 SQL 均校验不存在针对当前订阅者的待应用永久停发事件（`NO_PENDING_HARD_SUPPRESS_SQL`），即使对账队列短暂积压也能立即停发；30 天已应用清理保留仍参与活跃连续退信的事件，14 天未应用清理仅删除 `NOT EXISTS` 确实无法关联任何邮件的孤儿事件。
+
+## API 契约（阶段③ + 阶段⑥已实现）
 
 所有 JSON 使用 UTF-8；日期和价格单位采用上文约定。公开接口只读，不返回订阅者数据。未知 item/range 返回 400，不静默替换。错误响应统一为 `{ error: { code, message } }`。
 
@@ -105,6 +122,19 @@ flowchart TD
 - 请求体上限 64 KiB（包括无 Content-Length 的流式请求）、单批 1–100 条；拒绝额外字段。item_key 为白名单，单位固定 CNY/g，价格为正有限数并舍入到分，整数分须在安全整数范围且大于零。报价日期为有效 YYYY-MM-DD、不得早于 2000-01-01 或晚于 fetched_at 的上海日期。source_url 必须精确匹配该 item 在下方清单的 HTTPS 展示页，不允许凭据、额外路径或查询参数。fetched_at 接受 UTC ISO（秒或 1–3 位小数秒，Z 结尾），不得超前服务器时间 5 分钟；入库统一为毫秒精度 UTC ISO，再按时间顺序比较。重复 (`date`, `item_key`) 的歧义批次返回 400；单批任一记录校验失败则整批拒绝，脚本仅提交通过 adapter 校验的记录。
 - 验证后使用参数化查询、D1 batch 事务批处理 upsert；同批先读取已有键，再条件写入并通过 RETURNING 统计 accepted 与 updated，避免并发造成计数偏差。依赖 [D1 batch 事务保证](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch)，任一 SQL 失败整体回滚；全批成功返回 `{ accepted, updated, ignored }`，其中 accepted 为实际写入/更新总数，updated 为其中更新数，ignored 为因更旧时间戳未写入数。不存在已部分写入却声称全批失败的结果。
 - 400 表示请求非法，413 表示过大，429 表示限流，503 表示暂时不可写。重试仅针对网络错误、429、5xx，按 Retry-After 或退避重试；401/400 不盲目重试。日志不打印 Authorization、请求 secret 或完整响应凭据。
+
+### 阶段⑥提醒、Webhook 与管理 API
+
+能力就绪按端点职责拆分，避免维护期误伤退订：
+- **新订阅 / 申请管理链接**（`POST /api/alerts/subscribe`、`POST /api/alerts/manage-link`）：要求 `EMAIL_DELIVERY_ENABLED = "true"` 且完整配置 `SIGNING_SECRET`、`RESEND_API_KEY`、`RESEND_WEBHOOK_SECRET`、`TURNSTILE_SECRET_KEY`、`PUBLIC_BASE_URL`、`MAIL_FROM` 及合法 `TURNSTILE_ALLOWED_HOSTNAMES`（非测试模式下 fail-closed）。共享 `auth-entry:<ip>` 限流桶与 Turnstile 校验，返回中性 `202` 防邮箱枚举。单次 D1 `batch()` 原子绑定 `auth` 预算扣减（`budget_reserved = 1`）、订阅状态、无待应用永久停发事件校验、`last_auth_message_id` 更新及邮件账本建立；`deliverAuthMail` 在首次发送与每次重试前均通过统一原子门闸合并校验消息仍处于 `sending`（Webhook 已接受即短路）、实时订阅资格（含待应用永久停发检查）、全局 UTC `auth` 预算与单邮箱 UTC 每日 5 封上限（附提交后实时时钟复核）；跨 UTC 日成功切换新日预算时，如旧日确认无模糊尝试则在同批原子退还旧日未消费预留；确认未触达服务商时在同一 `batch()` 内按实际预留 UTC 日原子退款并解除冷却与日计数（覆盖 `confirm` 与 `manage` 两类邮件）。
+- **确认 / 管理 / 退订**（`POST /api/alerts/confirm`、`GET/PUT/DELETE /api/alerts/manage`、`POST /api/alerts/unsubscribe`、`POST /api/alerts/one-click-unsubscribe`）：仅要求配置 `SIGNING_SECRET`（全链路统一规范化并支持可选 `SIGNING_SECRET_PREVIOUS` 轮换验签，维护期关闭发信时依然可用）。管理凭据通过 `Authorization: Bearer <token>` 传递；`PUT` 在同一 D1 `batch()` 内更新规则（清除 `auto_paused_reason`）、同时取消旧版未尝试的 `pending` 与 `sending` 提醒（撤销租约），并仅针对当前规则按当日最新报价立即重评建单入队；`PUT/DELETE` 严格限定原始 `subscription_version` 与 `provider_attempted = 0`，阻断已撤销旧凭据副作用。RFC 8058 端点先验签 Token 再执行 8 KiB 流式上限的表单/multipart 解析。
+- **Resend Webhook**（`POST /api/webhooks/resend`）：仅依赖 `RESEND_WEBHOOK_SECRET`，使用 Svix HMAC-SHA256 验签与 ±5 分钟时间窗防重放。重复投递仅当 `applied = 1` 时短路返回 `duplicate: true`；`email.sent` / `email.delivered` / `email.delivery_delayed` 等接受证明事件可将任何非 `accepted` 状态原子回填为 `accepted` 并记录 `alert_rules.last_notified_date`；事件时间单调前进不倒退。退信分类严格区分 `Permanent`（永久停发 `suppressed_reason = 'bounced'`）、`Transient`（基于已应用事件时间戳对同订阅版本进行无序重算，同时间戳送达打断计数，达 3 次自动暂停并记 `auto_paused_reason = 'transient_bounce'`，仅真实 `email.delivered` 使计数降至 `< 3` 时自动恢复并在同批按当日报价补偿重建 Outbox，不永久拉黑）与 `Undetermined`（仅记录诊断）。
+- **投递状态机（Outbox → Queue → DLQ → Cron）**：
+  - 应用层 `MAX_ATTEMPTS = 4` 与 Queue `max_retries = 3`（首次 + 3 次重试 = 4 次实际发信尝试）对齐，租约有效期 60 秒；抢租约本身不递增 `attempt_count`，仅在通过预算门闸真正发信前递增，UTC 跨日 rollover 被拒绝时（含此前已有模糊尝试 `provider_attempted = 1` 的任务）同样回退本次未实际外发的 `attempt_count` 增量，确保预算耗尽绝不空耗尝试次数。
+  - **在途发信与撤销的串行化边界**：最终 D1 预发送门闸提交（Alert 提交 `provider_attempted = 1` / Auth 提交发信门闸）是不可撤销的在途边界。门闸提交前发生的退订、暂停、规则修改或已验签永久停发 Webhook 均会确定性阻断外发（0 次调用，且未尝试任务及确认未消费的 429 / 401 / 配额 / UTC rollover 失败分支会在同批取消旧版、退款并按当前报价补偿建单，普通 429 透传退避时间）；门闸提交后才竞态到达的撤销无法召回已发出的单次 HTTP 请求，但会立即阻断后续所有重试及未来提醒（已尝试任务保留 `provider_attempted = 1` 占位等待 Webhook 对账）。
+  - 抢租约、预发送门闸与 `fetch` 前实时时钟复核对**所有尝试（含 `provider_attempted = 1` 重试）**均强制核验实时订阅/规则资格、待应用永久停发事件、北京时间当日未跨日与当前 UTC 日预算；跨 UTC 日前或 D1 等待期间跨过午夜时强制切入新 UTC 日预算门闸或终止过期任务，严格守住北京时间每日一封与 UTC 90 封/日硬上限。
+  - 遇到有效租约忙直接 ACK 避免空耗 Queue 重试进入 DLQ；跨北京时间午夜的 Cron 清理与重复消费者均保护未过期有效租约，由租约持有者完成未发送预算回退后再回收；DLQ 仅在无活跃租约且已耗尽重试时标记 `dead_letter`。每 10 分钟 Cron 回收过期租约、淘汰过期版本 `budget_exhausted` 并为更新后的有效规则补建任务、仅刷新唯一的有效候选行（杜绝唯一索引冲突回滚）、清理已跨日非活跃租约任务、标记过期未完成认证邮件、故障隔离地执行永久停发优先且无年龄上限的 `JOIN` 补偿扫描（<=10 条/次），30 天清理保留仍参与活跃连续退信的事件，14 天清理仅删除确实无法关联任何邮件的孤儿 Webhook。
+- **最小 Admin 接口**（`GET /api/admin/alerts/stats`、`POST /api/admin/alerts/run`）：独立 `ADMIN_TOKEN` 鉴权，仅返回聚合指标与预算统计（零明文邮箱）；`POST /api/admin/alerts/run` 按原始请求体字节长度（含纯空白与 UTF-8 BOM）判断非空，非 JSON 返回 `415`、空白/BOM JSON 返回 `400`，支持 `recover` 与 `evaluate_today`（含与唯一索引口径一致的 `dry_run` 预估）。
 
 ## 数据源与 adapter 约定
 
@@ -140,9 +170,9 @@ flowchart TD
 
 ## 调度、延迟与保活（阶段⑤已实现）
 
-- 每天两次 schedule：`30 1 * * *`（01:30 UTC / 北京时间 09:30）和 `0 8 * * *`（08:00 UTC / 北京时间 16:00）。另设 `workflow_dispatch` 手动补跑；scrape 与 keepalive 都没有 push/PR 触发，合并本身不启动抓取。
+- 每天 6 次 schedule：UTC `01:30 / 02:15 / 03:15`（北京时间 `09:30 / 10:15 / 11:15`）和 UTC `08:15 / 08:45 / 09:30`（北京时间 `16:15 / 16:45 / 17:30`），每组三次机会并避开整点高峰。另设 `workflow_dispatch` 手动补跑；scrape 与 keepalive 都没有 push/PR 触发，合并本身不启动抓取。
 - workflow 要位于默认分支才会按 schedule 触发；公开仓库连续 60 天无仓库活动时会自动停用定时工作流。任务高峰期可能延迟，严重时排队任务可能被丢弃，不能承诺准点。上述平台行为见 [GitHub 官方事件说明](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)。
-- 产品按可能延迟数小时设计，不把 09:30 / 16:00 描述为已刷新时间；显示真实数据日期和陈旧提示。08:00 UTC 位于整点高峰，仍按已确定时间配置，用监测与补跑处理延迟。
+- 产品按可能延迟数小时设计，不把 09:30 / 16:15 描述为已刷新时间；显示真实数据日期和陈旧提示。每组三次窗口均避开整点高峰（原 08:00 已调整为 08:15），用监测与补跑处理延迟。
 - Scrape 使用 Ubuntu、pnpm 10.32.1、Node.js 24，冻结锁文件安装后调用现有 `pnpm ingest -- --upload`；仅授予 `contents: read`，超时 15 分钟。所有分支的定时/手动运行共用 `gold-price-scrape` concurrency group，`cancel-in-progress: false`，不取消进行中的上报；按 GitHub 默认队列语义保留一个运行和一个等待，新的等待任务可能替换旧的等待任务。
 - Keepalive 每月 1 日 03:17 UTC（北京时间 11:17，`17 3 1 * *`）或手动运行，仅授予 `actions: write`，超时 5 分钟。使用自动提供的工作流 token，分页列出本仓库 workflows，通过 `github.rest.actions.enableWorkflow` 恢复 `disabled_inactivity` 状态；保留维护者手动停用状态。无 checkout、文件写入或保活提交，不修改默认分支历史。
 - Keepalive **不能保证自动自愈**：若仓库 60 天无活动，它自身的 schedule 也可能被停用；仅在自身仍能运行时才可重新启用其它 workflow。维护者仍需每月检查最近成功运行与数据日期；自身被停时到 Actions 页面点 Enable，再手动运行 Keepalive 和 Scrape，或做一次真实仓库活动、确认 workflow 已启用后手动触发。不能把查看页面、API 调用或定时运行视为一定重置不活跃计时，不推荐空 commit 保活。
@@ -167,11 +197,9 @@ Worker 限定接受的方法、JSON 大小和字段，使用参数化 SQL；写�
 
 ## 部署与密钥配置
 
-完整操作顺序见 [部署文档](deploy.md)：维护者在本机登录 Cloudflare，创建远端 D1 并填入 `YOUR_D1_DATABASE_ID`，执行 `pnpm exec wrangler d1 migrations apply DB --remote`，交互设置 Worker `INGEST_TOKEN`，通过校验与构建后部署。阶段⑤只交付 workflow 与文档，不代为执行远端操作。
+完整操作顺序见 [部署文档](deploy.md)：生产站由 Workers Builds 自动部署，远端 D1 迁移（生产库与 Preview 测试库 `wrangler.preview-migrations.toml` 分离）与 Worker Secrets（`INGEST_TOKEN`、`SIGNING_SECRET`、`RESEND_API_KEY`、`RESEND_WEBHOOK_SECRET`、`TURNSTILE_SECRET_KEY`、`ADMIN_TOKEN`）由维护者按序交互设置；首次合并到 `main` 前必须先对生产库应用 `0002_alert_delivery.sql`。
 
-GitHub Actions 使用 `INGEST_URL`、`INGEST_TOKEN` 两个 repository secrets，不再使用仓库变量 `WORKER_BASE_URL`；该名称仅为现有 CLI 的进程环境变量。首次手动运行 Scrape 后检查 `/api/latest` 的关键项、真实报价日期和本轮摘要，再观察默认分支上的双 schedule。轮换 token 时同步 Worker 与 GitHub 两处，补跑验证；失败时拒绝写入，不留旁路。
-
-不将邮件服务凭据提前放入项目；等服务商确定后单独设计验证、退订和发信。敏感本地调试配置只能放 `.dev.vars` / `.env`（已忽略），不使用 `VITE_` 前缀。
+GitHub Actions 使用 `INGEST_URL`、`INGEST_TOKEN` 两个 repository secrets，不再使用仓库变量 `WORKER_BASE_URL`；该名称仅为现有 CLI 的进程环境变量。敏感本地调试配置只能放 `.dev.vars` / `.env`（已忽略），不使用 `VITE_` 前缀。
 
 ## 限制与风险
 
@@ -183,4 +211,4 @@ GitHub Actions 使用 `INGEST_URL`、`INGEST_TOKEN` 两个 repository secrets，
 
 ## 后续阶段
 
-阶段②已完成 adapter 与来源样本验证；阶段③已完成上述数据表、迁移、鉴权和 API。阶段④已完成行情卡、ECharts 历史走势、品牌表、来源页脚、提醒按钮占位及只读快照脚本。阶段⑤已完成双 schedule、手动补跑、沿用 CLI 运行摘要、API 保活和 CI；远端部署与 secrets 由维护者按部署文档配置。邮件服务商选定后再接验证/发信；实时行情留待 v2。
+阶段②已完成 adapter 与来源样本验证；阶段③已完成上述数据表、迁移、鉴权和 API；阶段④已完成行情卡、ECharts 历史走势、品种总览、来源页脚及只读快照脚本；阶段⑤已完成每日 6 次抓取调度、手动补跑、API 保活和 CI；阶段⑥已完成 `0002_alert_delivery.sql`、Transactional Outbox + Cloudflare Queues 租约投递、Resend 原生 `fetch` 发信与 Svix Webhook 状态回写、Turnstile + Rate Limiting 防滥用、双确认订阅 + 跨设备 Magic Link 管理 + RFC 8058 一键退订及前端弹窗/落地页。实时行情留待 v2。

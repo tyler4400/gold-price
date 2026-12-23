@@ -56,7 +56,16 @@ beforeAll(async () => {
     await db.batch(statements.map(sql => db.prepare(sql)));
   }
 });
-beforeEach(async () => { await db.prepare('DELETE FROM daily_prices').run(); });
+beforeEach(async () => {
+  await db.batch([
+    db.prepare('DELETE FROM webhook_events'),
+    db.prepare('DELETE FROM email_messages'),
+    db.prepare('DELETE FROM email_daily_budget'),
+    db.prepare('DELETE FROM alert_rules'),
+    db.prepare('DELETE FROM subscribers'),
+    db.prepare('DELETE FROM daily_prices'),
+  ]);
+});
 afterAll(async () => { await Promise.all([mf?.dispose(), noSecret?.dispose()]); });
 
 it('healthz and static assets work; all unknown API paths stay JSON, methods are restricted', async () => {
@@ -288,7 +297,13 @@ describe('history', () => {
 
 it('migration creates reserved tables with unique email, foreign keys and unique rules', async () => {
   const columns = await db.prepare('PRAGMA table_info(subscribers)').all<{ name: string }>();
-  expect(columns.results.map(r => r.name)).toEqual(['id', 'email', 'email_normalized', 'status', 'verified_at', 'verification_token_hash', 'verification_expires_at', 'created_at', 'updated_at']);
+  expect(columns.results.map(r => r.name)).toEqual([
+    'id', 'email', 'email_normalized', 'status', 'verified_at', 'verification_token_hash',
+    'verification_expires_at', 'created_at', 'updated_at',
+    'subscription_version', 'suppressed_reason', 'transient_bounce_count',
+    'last_delivered_event_at', 'last_transient_bounce_at',
+    'last_auth_mail_at', 'last_auth_message_id', 'auth_mail_day', 'auth_mail_day_count',
+  ]);
   await expect(db.prepare("INSERT INTO alert_rules (id, subscriber_id, item_key, lower_price, created_at, updated_at) VALUES ('rule', 'missing', 'sge_au9999', 1, 'now', 'now')").run()).rejects.toThrow();
   await db.prepare("INSERT INTO subscribers (id, email, email_normalized, created_at, updated_at) VALUES ('test', 'Test@example.com', 'test@example.com', 'now', 'now')").run();
   try {

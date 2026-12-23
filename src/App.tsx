@@ -11,6 +11,8 @@ import { parseLatest } from "@/lib/market";
 export function App() {
   const latest = useMarket("/api/latest", parseLatest);
   const quotes = latest.data?.items ?? [];
+  const mainQuote = quotes.find((item) => item.item_key === "sge_au9999");
+
   return (
     <div className="page-layout">
       <a className="skip-link" href="#main-content">
@@ -30,14 +32,19 @@ export function App() {
         </header>
         <main id="main-content">
           <div className="page-intro">
-            <div>
+            <div className="page-intro-copy">
               <p className="eyebrow">公开金价 · 每日记录</p>
               <h1>让金价变化，一目了然。</h1>
               <p className="intro-description">
-                基础金价、国际参考与品牌饰品报价，在这里一起看。
+                汇总上金所基础金价 Au99.99、国际现货折算参考与主流品牌足金饰品价，支持设置到价邮件提醒。
               </p>
             </div>
-            <PriceAlertButton />
+            <div className="page-intro-actions">
+              <PriceAlertButton
+                currentPrice={mainQuote?.price}
+                priceDate={mainQuote?.date}
+              />
+            </div>
           </div>
           {latest.loading && <Loading>正在加载最新行情…</Loading>}
           {latest.error && (

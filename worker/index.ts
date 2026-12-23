@@ -1,39 +1,59 @@
-import { timingSafeEqual } from 'node:crypto';
-import type { D1Database } from '@cloudflare/workers-types';
+import type { D1Database, ExecutionContext, MessageBatch, ScheduledController } from '@cloudflare/workers-types';
 import { ITEM_KEYS, shanghaiDate } from '../ingest/core.ts';
 import type { PriceRecord } from '../ingest/core.ts';
+import { handleAdminRun, handleAdminStats } from './admin.ts';
+import { buildAlertOutboxStatement, enqueuePendingAlerts, handleAlertQueueBatch, runScheduledRecovery } from './alerts.ts';
+import { constantTimeEqualSecret } from './crypto.ts';
+import { getPublicBaseUrl, isOutboundMailReady } from './env.ts';
+import type { AlertQueueMessage, Env } from './env.ts';
+import {
+  handleAlertsConfig,
+  handleBrowserUnsubscribe,
+  handleConfirm,
+  handleManageDelete,
+  handleManageGet,
+  handleManageLink,
+  handleManagePut,
+  handleOneClickUnsubscribe,
+  handleSubscribe,
+} from './subscriptions.ts';
 import { ApiError, isItem, readJson, validateRecords } from './validation.ts';
+import { handleResendWebhook } from './webhook.ts';
 
-export interface Env {
-  ASSETS: { fetch(request: Request): Promise<Response> };
-  DB: D1Database;
-  INGEST_TOKEN?: string;
-}
+export type { Env };
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'Cache-Control': 'no-store',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+};
 
 function json(value: unknown, status = 200): Response {
-  return Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
+  return Response.json(value, { status, headers: SECURITY_HEADERS });
 }
-async function authenticate(request: Request, secret: string | undefined): Promise<void> {
+
+async function authenticateIngest(request: Request, secret: string | undefined): Promise<void> {
   if (!secret?.trim()) throw new ApiError(503, 'ingest_unavailable', '尚未配置上报密钥');
   const supplied = /^Bearer ([^\s]+)$/i.exec(request.headers.get('authorization') ?? '')?.[1] ?? '';
-  // Compare fixed-size digests with the runtime's constant-time primitive, including unequal token lengths.
-  const encoder = new TextEncoder();
-  const [expectedHash, suppliedHash] = await Promise.all([
-    crypto.subtle.digest('SHA-256', encoder.encode(secret)),
-    crypto.subtle.digest('SHA-256', encoder.encode(supplied)),
-  ]);
-  if (!timingSafeEqual(new Uint8Array(expectedHash), new Uint8Array(suppliedHash))) {
+  if (!supplied || !(await constantTimeEqualSecret(secret, supplied))) {
     throw new ApiError(401, 'unauthorized', '上报凭据缺失或无效');
   }
 }
 
-async function ingest(request: Request, env: Env): Promise<Response> {
-  await authenticate(request, env.INGEST_TOKEN);
+async function ingest(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+  await authenticateIngest(request, env.INGEST_TOKEN);
   const records = validateRecords(await readJson(request));
   const payload = JSON.stringify(records);
-  // Both the existence snapshot and conditional upsert run in ONE D1 transaction.
-  // RETURNING counts only accepted rows, so concurrent writers cannot corrupt the summary.
-  const [before, written] = await env.DB.batch<{ date: string; item_key: string }>([
+  const now = new Date();
+  const today = shanghaiDate(now);
+  const nowIso = now.toISOString();
+
+  const todaySge = isOutboundMailReady(env)
+    ? records.find(record => record.item_key === 'sge_au9999' && record.date === today)
+    : undefined;
+
+  // Existence snapshot, conditional price upsert, and (when enabled) transactional alert outbox run in ONE D1 batch.
+  const statements = [
     env.DB.prepare(`SELECT date, item_key FROM daily_prices WHERE (date, item_key) IN (
       SELECT json_extract(value, '$.date'), json_extract(value, '$.item_key') FROM json_each(?)
     )`).bind(payload),
@@ -46,27 +66,60 @@ async function ingest(request: Request, env: Env): Promise<Response> {
         source_url = excluded.source_url, fetched_at = excluded.fetched_at
       WHERE excluded.fetched_at >= daily_prices.fetched_at
       RETURNING date, item_key`).bind(payload),
-  ]);
+  ];
+
+  if (todaySge) {
+    statements.push(
+      buildAlertOutboxStatement(env.DB, todaySge, today, nowIso, {
+        mailFrom: env.MAIL_FROM?.trim(),
+        publicBaseUrl: getPublicBaseUrl(env),
+      }),
+    );
+  }
+
+  const results = await env.DB.batch<{ date: string; item_key: string }>(statements);
+  const before = results[0];
+  const written = results[1];
   if (!before || !written) throw new Error('Missing D1 batch results');
+
   const existing = new Set(before.results.map(row => `${row.date}/${row.item_key}`));
   const accepted = written.results.length;
   const updated = written.results.filter(row => existing.has(`${row.date}/${row.item_key}`)).length;
+
+  const sgeAccepted = todaySge !== undefined && written.results.some(row => row.item_key === 'sge_au9999' && row.date === today);
+  if (sgeAccepted && env.ALERT_QUEUE) {
+    const pushPromise = enqueuePendingAlerts(env, now, 100).catch(error => {
+      console.error('Failed to enqueue alerts after ingest (Cron will recover)', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
+    if (ctx) ctx.waitUntil(pushPromise);
+    else await pushPromise;
+  }
+
   return json({ accepted, updated, ignored: records.length - accepted });
 }
 
 async function latest(db: D1Database): Promise<Response> {
-  const { results } = await db.prepare(`WITH ranked AS (
-    SELECT *, ROW_NUMBER() OVER (PARTITION BY item_key ORDER BY date DESC) AS rank FROM daily_prices
-  ) SELECT current.date, current.item_key, current.price, current.unit, current.source_url, current.fetched_at,
-    previous.date AS previous_date, previous.price AS previous_price
-    FROM ranked current LEFT JOIN ranked previous ON current.item_key = previous.item_key AND previous.rank = 2
-    WHERE current.rank = 1 ORDER BY current.item_key`).all<PriceRecord & { previous_date: string | null; previous_price: number | null }>();
-  return json({ items: results.map(({ previous_price, ...row }) => {
-    const previousCents = previous_price === null ? null : Math.round(previous_price * 100);
-    const difference = previousCents === null ? null : Math.round(row.price * 100) - previousCents;
-    return { ...row, change: difference === null ? null : difference / 100,
-      change_percent: difference === null || previousCents === null ? null : Math.round(difference / previousCents * 10_000) / 100 };
-  }) });
+  const { results } = await db
+    .prepare(`WITH ranked AS (
+      SELECT *, ROW_NUMBER() OVER (PARTITION BY item_key ORDER BY date DESC) AS rank FROM daily_prices
+    ) SELECT current.date, current.item_key, current.price, current.unit, current.source_url, current.fetched_at,
+      previous.date AS previous_date, previous.price AS previous_price
+      FROM ranked current LEFT JOIN ranked previous ON current.item_key = previous.item_key AND previous.rank = 2
+      WHERE current.rank = 1 ORDER BY current.item_key`)
+    .all<PriceRecord & { previous_date: string | null; previous_price: number | null }>();
+  return json({
+    items: results.map(({ previous_price, ...row }) => {
+      const previousCents = previous_price === null ? null : Math.round(previous_price * 100);
+      const difference = previousCents === null ? null : Math.round(row.price * 100) - previousCents;
+      return {
+        ...row,
+        change: difference === null ? null : difference / 100,
+        change_percent: difference === null || previousCents === null ? null : Math.round((difference / previousCents) * 10_000) / 100,
+      };
+    }),
+  });
 }
 
 export function historyBounds(range: string, now = new Date()): { from: string; to: string } {
@@ -75,6 +128,7 @@ export function historyBounds(range: string, now = new Date()): { from: string; 
   start.setUTCDate(start.getUTCDate() - (Number.parseInt(range, 10) - 1));
   return { from: start.toISOString().slice(0, 10), to };
 }
+
 async function history(url: URL, db: D1Database): Promise<Response> {
   const item = url.searchParams.get('item');
   const range = url.searchParams.get('range') ?? '30d';
@@ -84,39 +138,104 @@ async function history(url: URL, db: D1Database): Promise<Response> {
   }
   const { from, to } = historyBounds(range);
   if (all) {
-    const { results } = await db.prepare(`SELECT item_key, date, price, source_url, fetched_at FROM daily_prices
-      WHERE date >= ? AND date <= ? ORDER BY item_key, date ASC`).bind(from, to)
+    const { results } = await db
+      .prepare(`SELECT item_key, date, price, source_url, fetched_at FROM daily_prices
+        WHERE date >= ? AND date <= ? ORDER BY item_key, date ASC`)
+      .bind(from, to)
       .all<Pick<PriceRecord, 'item_key' | 'date' | 'price' | 'source_url' | 'fetched_at'>>();
-    return json({ unit: 'CNY/g', range, from, to, series: ITEM_KEYS.map(item_key => ({
-      item_key,
-      points: results.filter(row => row.item_key === item_key)
-        .map(({ date, price, source_url, fetched_at }) => ({ date, price, source_url, fetched_at })),
-    })) });
+    return json({
+      unit: 'CNY/g',
+      range,
+      from,
+      to,
+      series: ITEM_KEYS.map(item_key => ({
+        item_key,
+        points: results
+          .filter(row => row.item_key === item_key)
+          .map(({ date, price, source_url, fetched_at }) => ({ date, price, source_url, fetched_at })),
+      })),
+    });
   }
-  const { results: points } = await db.prepare(`SELECT date, price, source_url, fetched_at FROM daily_prices
-    WHERE item_key = ? AND date >= ? AND date <= ? ORDER BY date ASC`).bind(item, from, to).all();
+  const { results: points } = await db
+    .prepare(`SELECT date, price, source_url, fetched_at FROM daily_prices
+      WHERE item_key = ? AND date >= ? AND date <= ? ORDER BY date ASC`)
+    .bind(item, from, to)
+    .all();
   return json({ item_key: item, unit: 'CNY/g', range, from, to, points });
 }
 
+const ALLOWED_METHODS: Record<string, readonly string[]> = {
+  '/healthz': ['GET'],
+  '/api/latest': ['GET'],
+  '/api/history': ['GET'],
+  '/api/ingest': ['POST'],
+  '/api/alerts/config': ['GET'],
+  '/api/alerts/subscribe': ['POST'],
+  '/api/alerts/confirm': ['POST'],
+  '/api/alerts/manage-link': ['POST'],
+  '/api/alerts/manage': ['GET', 'PUT', 'DELETE'],
+  '/api/alerts/unsubscribe': ['POST'],
+  '/api/alerts/one-click-unsubscribe': ['POST'],
+  '/api/webhooks/resend': ['POST'],
+  '/api/admin/alerts/stats': ['GET'],
+  '/api/admin/alerts/run': ['POST'],
+};
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    const methods: Record<string, string> = { '/healthz': 'GET', '/api/latest': 'GET', '/api/history': 'GET', '/api/ingest': 'POST' };
     try {
-      const method = methods[url.pathname];
-      if (method && method !== request.method) {
-        throw new ApiError(405, 'method_not_allowed', `此接口仅支持 ${method}`);
+      const allowed = ALLOWED_METHODS[url.pathname];
+      if (allowed && !allowed.includes(request.method)) {
+        throw new ApiError(405, 'method_not_allowed', `此接口仅支持 ${allowed.join(' / ')}`);
       }
       if (url.pathname === '/healthz') return json({ status: 'ok', stage: 'api' });
       if (url.pathname === '/api/latest') return await latest(env.DB);
       if (url.pathname === '/api/history') return await history(url, env.DB);
-      if (url.pathname === '/api/ingest') return await ingest(request, env);
-      if (url.pathname === '/api' || url.pathname.startsWith('/api/')) throw new ApiError(404, 'not_found', '接口不存在');
-      return await env.ASSETS.fetch(request);
+      if (url.pathname === '/api/ingest') return await ingest(request, env, ctx);
+      if (url.pathname === '/api/alerts/config') return handleAlertsConfig(env);
+      if (url.pathname === '/api/alerts/subscribe') return await handleSubscribe(request, env, ctx);
+      if (url.pathname === '/api/alerts/confirm') return await handleConfirm(request, env);
+      if (url.pathname === '/api/alerts/manage-link') return await handleManageLink(request, env, ctx);
+      if (url.pathname === '/api/alerts/manage') {
+        if (request.method === 'GET') return await handleManageGet(request, env);
+        if (request.method === 'PUT') return await handleManagePut(request, env, ctx);
+        return await handleManageDelete(request, env);
+      }
+      if (url.pathname === '/api/alerts/unsubscribe') return await handleBrowserUnsubscribe(request, env);
+      if (url.pathname === '/api/alerts/one-click-unsubscribe') return await handleOneClickUnsubscribe(request, env, url);
+      if (url.pathname === '/api/webhooks/resend') return await handleResendWebhook(request, env);
+      if (url.pathname === '/api/admin/alerts/stats') return await handleAdminStats(request, env);
+      if (url.pathname === '/api/admin/alerts/run') return await handleAdminRun(request, env);
+
+      if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+        throw new ApiError(404, 'not_found', '接口不存在');
+      }
+      const assetResponse = await env.ASSETS.fetch(request);
+      // Enforce Referrer-Policy on SPA HTML responses so fragment/path navigation never leaks referrers.
+      if (assetResponse.headers.get('content-type')?.includes('text/html')) {
+        const headers = new Headers(assetResponse.headers);
+        headers.set('Referrer-Policy', 'no-referrer');
+        return new Response(assetResponse.body, {
+          status: assetResponse.status,
+          statusText: assetResponse.statusText,
+          headers,
+        });
+      }
+      return assetResponse;
     } catch (error) {
-      // Do not log request headers, body, SQL errors or secret-bearing native exceptions.
+      // Never leak raw headers, request body, SQL diagnostics, or secret-bearing exceptions.
       const e = error instanceof ApiError ? error : new ApiError(503, 'service_unavailable', '服务暂时不可用，请稍后重试');
       return json({ error: { code: e.code, message: e.message } }, e.status);
     }
+  },
+
+  async queue(batch: MessageBatch<AlertQueueMessage>, env: Env): Promise<void> {
+    await handleAlertQueueBatch(batch, env);
+  },
+
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    const summary = await runScheduledRecovery(env, new Date(controller.scheduledTime));
+    console.log('Scheduled alert recovery complete', { cron: controller.cron, ...summary });
   },
 };

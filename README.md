@@ -1,8 +1,8 @@
 # gold-price
 
-公开金价走势页 + 到价邮件提醒。汇总上金所基础金价 Au99.99、国际现货金参考价和品牌足金饰品价，并保留每日历史记录。v1 的「设到价提醒」只做按钮占位，点击提示「即将上线」；发信、邮箱验证和订阅操作等用户选定邮件服务商后再接。
+公开金价走势页 + 到价邮件提醒。汇总上金所基础金价 Au99.99、国际现货金参考价和品牌足金饰品价，保留每日历史记录，并支持基于 Resend + Cloudflare Queues + Turnstile 的双重确认到价邮件提醒与跨设备规则管理。
 
-**当前完成阶段①–⑤：脚手架、本机抓取、D1/Worker API、完整行情前端，以及 GitHub Actions 定时抓取、保活与 CI。** 首页展示基础报价、ECharts 历史走势和八个品牌的足金饰品价，直接请求同源 latest/history API。加载、空库、请求失败及重试、缺失品牌、无前值和非今日数据均有独立提示。提醒按钮只提示「即将上线」。定时任务与首次部署配置见 [部署文档](docs/deploy.md)；订阅者和提醒规则仅建表，没有订阅 API、邮箱验证或发信。
+**当前已完成阶段①–⑥：脚手架、本机抓取、D1/Worker API、完整行情前端、GitHub Actions 每日 6 次抓取/保活/CI，以及 Au99.99 到价邮件提醒全套闭环。** 首页展示基础报价、ECharts 历史走势和全部品种最新行情，点击「设到价提醒」可订阅或申请跨设备管理链接；落地页 `/alert/confirm`、`/alert/manage`、`/alert/unsubscribe` 独立轻量化渲染，不触发行情与图表加载。上线配置顺序见 [部署文档](docs/deploy.md)。
 
 ## 技术栈
 
@@ -44,6 +44,13 @@ pnpm preview
 
    ```dotenv
    INGEST_TOKEN=dev-ingest-token
+   # 如需本地调试到价提醒接口，可补充以下开发用假密钥与开关：
+   # EMAIL_DELIVERY_ENABLED=true
+   # SIGNING_SECRET=dev-signing-secret-at-least-32-chars
+   # ADMIN_TOKEN=dev-admin-token
+   # TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA
+   # RESEND_API_KEY=re_local_test_key
+   # RESEND_WEBHOOK_SECRET=whsec_bG9jYWwtdGVzdC13ZWJob29rLXNlY3JldA==
    ```
 
    `.dev.vars` / `.env` 及环境变体均已忽略，勿提交。`local` 环境读取 `.dev.vars.local` 时会优先于 `.dev.vars`，使用其中一个即可；不要配置真实生产密钥。没有配置密钥时 `/api/ingest` 返回 503。
@@ -175,13 +182,13 @@ pnpm ingest -- --dry-run
 
 | 路径               | 用途                                    |
 | ------------------ | --------------------------------------- |
-| `src/`             | 中文行情卡、历史图表、品种汇总表、来源页脚及主题组件 |
+| `src/`             | 中文行情卡、历史图表、品种汇总表、提醒订阅弹窗、`/alert/*` 独立落地页及主题组件 |
 | `scripts/preview-snapshot.ts` | CVM 静态预览的只读快照导出 |
-| `worker/`          | 静态资源、健康检查、查询与鉴权上报 API                  |
-| `ingest/` | 阶段② adapters、CLI、上报客户端、离线 fixtures 与单测 |
-| `migrations/`      | 三表的正式 D1 SQL 迁移           |
-| `wrangler.toml`    | 静态资源配置、生产自定义域名、Workers Observability、生产 D1 及本地 D1 绑定 |
-| `docs/`            | 架构、产品说明和现有视觉稿              |
+| `worker/`          | 静态资源、健康检查、行情查询/上报、到价提醒订阅、Queue/Cron 投递、Resend Webhook 与 Admin API |
+| `ingest/`          | 阶段② adapters、CLI、上报客户端、离线 fixtures 与单测 |
+| `migrations/`      | `0001_initial.sql` 与 `0002_alert_delivery.sql` 六表正式 D1 SQL 迁移 |
+| `wrangler.toml` / `wrangler.preview-migrations.toml` | 静态资源配置、生产自定义域名、Observability、Queue/Cron/Rate Limit、生产/本地/预览 D1 绑定与预览迁移配置 |
+| `docs/`            | 架构、产品说明、部署文档和历史视觉稿    |
 
 ## 部署与自动化
 
@@ -196,4 +203,4 @@ Scrape 每日两组时段运行：UTC 01:30 / 02:15 / 03:15 和 08:15 / 08:45 / 
 - [项目说明书](docs/spec.md)：v1 范围、页面、提醒规则、数据项与后续验收。
 - [视觉稿](docs/mockups/)：保留原有七张图，仅作设计参考，不代表已实现。
 
-阶段①脚手架与文档 → 阶段②数据源 adapters → 阶段③ D1 与 Worker API → 阶段④完整行情页 → 阶段⑤定时抓取与保活。邮件验证和发信另待服务商选定；实时行情属于 v2。
+阶段①脚手架与文档 → 阶段②数据源 adapters → 阶段③ D1 与 Worker API → 阶段④完整行情页 → 阶段⑤定时抓取与保活 → 阶段⑥到价邮件提醒与跨设备管理。实时行情留待 v2。
