@@ -35,7 +35,7 @@ run_worker_first = ["/healthz", "/api", "/api/*"]
 
 [vars]
 PUBLIC_BASE_URL = "https://daily-gold.tyler4400.com"
-MAIL_FROM = "每日金价 <notification@gold-price.tyler4400.com>"
+MAIL_FROM = "每日金价 <notification@daily-gold.tyler4400.com>"
 TURNSTILE_SITE_KEY = "0x4AAAAAAG9kgiihUKKnUE0t"
 TURNSTILE_ALLOWED_HOSTNAMES = "daily-gold.tyler4400.com,gold-price.tyler4400g.workers.dev"
 EMAIL_DELIVERY_ENABLED = "true"
@@ -90,7 +90,7 @@ routes = []
 
 [env.local.vars]
 PUBLIC_BASE_URL = "http://127.0.0.1:8787"
-MAIL_FROM = "每日金价 <notification@gold-price.tyler4400.com>"
+MAIL_FROM = "每日金价 <notification@daily-gold.tyler4400.com>"
 TURNSTILE_SITE_KEY = "1x00000000000000000000AA"
 TURNSTILE_ALLOWED_HOSTNAMES = ""
 TURNSTILE_TEST_MODE = "true"
@@ -151,7 +151,7 @@ migrations_table = "gold_price_migrations"
 
 [previews.vars]
 PUBLIC_BASE_URL = ""
-MAIL_FROM = "每日金价 <notification@gold-price.tyler4400.com>"
+MAIL_FROM = "每日金价 <notification@daily-gold.tyler4400.com>"
 TURNSTILE_SITE_KEY = "1x00000000000000000000AA"
 TURNSTILE_ALLOWED_HOSTNAMES = ""
 TURNSTILE_TEST_MODE = "true"

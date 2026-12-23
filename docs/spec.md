@@ -67,7 +67,7 @@
 - 同一个用户命中后，北京时间同一天最多一封；同一天后续抓取、队列重试、修改规则或退订重订均不会在当日重复发送。对已向邮件服务商提交但响应超时的未知结果任务保留当日占位，防止改规则后二次发信。
 - 规则存 D1，通过 30 分钟有效的跨设备 Magic Link（`/alert/manage#token=...`）读取、修改阈值、暂停/恢复启用或退订；`localStorage` 只用于主题偏好，不存放订阅数据或敏感凭据。
 - `last_notified_date` 仅在服务商明确接受投递或已验签 Webhook 确认送达/接受事实时原子写入，发信失败不误记成功；退订同时支持邮件内点击 `/alert/unsubscribe#token=...`（自实际发信起完整 90 天有效，附 60 秒发送准备容差与 24 小时同日重试余量，版本撤销）与 RFC 8058 一键 POST 退订，维护期关闭发信时仍允许有效凭据完成退订与规则管理；以最终 D1 预发送门闸提交为不可撤销的在途边界，门闸提交前的退订/暂停/投诉均确定性阻止发信，提交后竞态到达的撤销立即阻断全部后续重试与未来邮件。
-- 发信使用 Resend 独立子域名 `每日金价 <notification@gold-price.tyler4400.com>`，UTC 每日预算上限 90 封（认证邮件桶 15 封 + 提醒邮件桶 75 封），不提供回复 `TD` 进站退订。
+- 发信使用 Resend 独立子域名 `每日金价 <notification@daily-gold.tyler4400.com>`，UTC 每日预算上限 90 封（认证邮件桶 15 封 + 提醒邮件桶 75 封），不提供回复 `TD` 进站退订。
 
 ## 数据项与来源、跳转链接
 
@@ -121,7 +121,7 @@
 
 ### 阶段⑥：到价邮件提醒（已实现）
 
-- 首页弹窗与 `/alert/confirm`、`/alert/manage`、`/alert/unsubscribe` 独立落地页走通；URL token 仅通过 `#token=` fragment 传入并在 React 挂载前一次性读取并清理地址栏，HTML/API 均返回 `Referrer-Policy: no-referrer`。
+- 首页弹窗与 `/alert/confirm`、`/alert/manage`、`/alert/unsubscribe` 独立落地页走通；URL token 仅通过 `#token=` fragment 传入并在 React 挂载前一次性读取并清理地址栏，`/alert/*` 落地页与 API 返回 `Referrer-Policy: no-referrer`，首页 `/` 返回 `strict-origin-when-cross-origin` 以兼容 Turnstile。
 - 订阅/申请管理链接受 Turnstile（严格校验 hostname + action）、共享入口限流、120 秒防轰炸冷却与 UTC 每日双桶原子预算保护；防邮箱枚举统一返回中性 `202` 文案。
 - `POST /api/ingest` 接收今日有效 `sge_au9999` 报价时，在同一次 D1 `batch()` 事务中为命中规则创建 Outbox 任务，经 Cloudflare Queues 低并发消费 + 每 10 分钟 Cron 恢复租约/漏发/待对账 Webhook。
 - Svix 验签处理 Resend Webhook：`Permanent` 退信与 `complained` / `suppressed` 永久停发并撤销旧链接；`Transient` 退信累计达 3 次自动暂停规则；`Undetermined` 仅记录诊断不误封。

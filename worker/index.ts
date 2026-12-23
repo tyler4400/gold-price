@@ -212,10 +212,13 @@ export default {
         throw new ApiError(404, 'not_found', '接口不存在');
       }
       const assetResponse = await env.ASSETS.fetch(request);
-      // Enforce Referrer-Policy on SPA HTML responses so fragment/path navigation never leaks referrers.
+      // Enforce strict no-referrer on /alert/* token landing pages; keep strict-origin-when-cross-origin on / so Turnstile receives origin context.
       if (assetResponse.headers.get('content-type')?.includes('text/html')) {
         const headers = new Headers(assetResponse.headers);
-        headers.set('Referrer-Policy', 'no-referrer');
+        headers.set(
+          'Referrer-Policy',
+          url.pathname.startsWith('/alert/') ? 'no-referrer' : 'strict-origin-when-cross-origin',
+        );
         return new Response(assetResponse.body, {
           status: assetResponse.status,
           statusText: assetResponse.statusText,

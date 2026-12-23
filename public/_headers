@@ -1,3 +1,7 @@
 /*
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Content-Type-Options: nosniff
+
+/alert/*
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff

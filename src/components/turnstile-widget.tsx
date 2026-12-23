@@ -13,7 +13,7 @@ interface TurnstileApi {
       language?: string;
       callback?: (token: string) => void;
       "expired-callback"?: () => void;
-      "error-callback"?: () => void;
+      "error-callback"?: (errorCode?: string) => void;
     },
   ): string;
   reset(widgetId?: string): void;
@@ -122,44 +122,51 @@ export function TurnstileWidget({
 
   useEffect(() => {
     let cancelled = false;
+    let rafId: number | null = null;
     let mountedWidgetId: string | null = null;
     setLoadError(null);
     onTokenRef.current("");
 
     void loadTurnstileScript()
       .then((api) => {
-        if (cancelled || !containerRef.current) return;
-        containerRef.current.innerHTML = "";
-        const availableWidth =
-          containerRef.current.clientWidth ||
-          containerRef.current.parentElement?.clientWidth ||
-          window.innerWidth;
-        const size: "normal" | "compact" = compact || (availableWidth > 0 && availableWidth < 300) ? "compact" : "normal";
+        if (cancelled) return;
+        // Wait one frame so parent <dialog>.showModal() completes top-layer layout before Turnstile initializes.
+        rafId = window.requestAnimationFrame(() => {
+          if (cancelled || !containerRef.current) return;
+          containerRef.current.innerHTML = "";
+          const availableWidth =
+            containerRef.current.clientWidth ||
+            containerRef.current.parentElement?.clientWidth ||
+            window.innerWidth;
+          const size: "normal" | "compact" = compact || (availableWidth > 0 && availableWidth < 300) ? "compact" : "normal";
 
-        const isActive = () => !cancelled && mountedWidgetId !== null && widgetIdRef.current === mountedWidgetId;
+          const isActive = () => !cancelled && mountedWidgetId !== null && widgetIdRef.current === mountedWidgetId;
 
-        mountedWidgetId = api.render(containerRef.current, {
-          sitekey: siteKey,
-          action,
-          theme: resolvedTheme,
-          size,
-          language: "zh-cn",
-          callback: (token) => {
-            if (!isActive()) return;
-            setLoadError(null);
-            onTokenRef.current(token);
-          },
-          "expired-callback": () => {
-            if (!isActive()) return;
-            onTokenRef.current("");
-          },
-          "error-callback": () => {
-            if (!isActive()) return;
-            onTokenRef.current("");
-            setLoadError("人机验证遇到异常，请点击下方重新加载");
-          },
+          mountedWidgetId = api.render(containerRef.current, {
+            sitekey: siteKey,
+            action,
+            theme: resolvedTheme,
+            size,
+            language: "zh-cn",
+            callback: (token) => {
+              if (!isActive()) return;
+              setLoadError(null);
+              onTokenRef.current(token);
+            },
+            "expired-callback": () => {
+              if (!isActive()) return;
+              onTokenRef.current("");
+            },
+            "error-callback": (errorCode?: string) => {
+              if (!isActive()) return;
+              onTokenRef.current("");
+              const codeSuffix = errorCode ? `（错误码 ${errorCode}）` : "";
+              console.warn("Turnstile verification failed", { errorCode });
+              setLoadError(`人机验证未通过${codeSuffix}，如开启了代理、广告拦截或浏览器调试请尝试切换网络或无痕窗口后重试`);
+            },
+          });
+          widgetIdRef.current = mountedWidgetId;
         });
-        widgetIdRef.current = mountedWidgetId;
       })
       .catch((error: unknown) => {
         if (!cancelled) {
@@ -169,6 +176,7 @@ export function TurnstileWidget({
 
     return () => {
       cancelled = true;
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       const toRemove = mountedWidgetId ?? widgetIdRef.current;
       if (widgetIdRef.current === toRemove) {
         widgetIdRef.current = null;

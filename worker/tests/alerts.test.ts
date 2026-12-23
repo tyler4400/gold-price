@@ -112,7 +112,7 @@ function buildDirectEnv(overrides: Partial<Env> = {}, queuedIds: string[] = []):
     TURNSTILE_ALLOWED_HOSTNAMES: 'daily-gold.tyler4400.com',
     TURNSTILE_TEST_MODE: 'false',
     PUBLIC_BASE_URL: ORIGIN,
-    MAIL_FROM: '每日金价 <notification@gold-price.tyler4400.com>',
+    MAIL_FROM: '每日金价 <notification@daily-gold.tyler4400.com>',
     EMAIL_DELIVERY_ENABLED: 'true',
     DAILY_EMAIL_BUDGET_AUTH: '15',
     DAILY_EMAIL_BUDGET_ALERT: '75',
@@ -367,7 +367,7 @@ beforeAll(async () => {
         TURNSTILE_ALLOWED_HOSTNAMES: 'daily-gold.tyler4400.com',
         TURNSTILE_TEST_MODE: 'false',
         PUBLIC_BASE_URL: ORIGIN,
-        MAIL_FROM: '每日金价 <notification@gold-price.tyler4400.com>',
+        MAIL_FROM: '每日金价 <notification@daily-gold.tyler4400.com>',
         EMAIL_DELIVERY_ENABLED: 'true',
         DAILY_EMAIL_BUDGET_AUTH: '15',
         DAILY_EMAIL_BUDGET_ALERT: '75',
@@ -423,7 +423,7 @@ beforeAll(async () => {
         TURNSTILE_ALLOWED_HOSTNAMES: 'daily-gold.tyler4400.com',
         TURNSTILE_TEST_MODE: 'false',
         PUBLIC_BASE_URL: ORIGIN,
-        MAIL_FROM: '每日金价 <notification@gold-price.tyler4400.com>',
+        MAIL_FROM: '每日金价 <notification@daily-gold.tyler4400.com>',
         EMAIL_DELIVERY_ENABLED: 'true',
         DAILY_EMAIL_BUDGET_AUTH: '15',
         DAILY_EMAIL_BUDGET_ALERT: '75',
@@ -468,6 +468,7 @@ describe('Preview safety, maintenance mode (P1-08), rate limiting (P2-05), and b
     expect((await postJson('/api/alerts/subscribe', { email: 'a@example.com', lower_price: 600, turnstile_token: 'x' }, {}, previewMf)).status).toBe(503);
     expect((await previewMf.dispatchFetch(`${ORIGIN}/api/latest`)).status).toBe(200);
     expect((await previewMf.dispatchFetch(`${ORIGIN}/alert/confirm`)).headers.get('referrer-policy')).toBe('no-referrer');
+    expect((await previewMf.dispatchFetch(`${ORIGIN}/`)).headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
 
     expect(getDailyBudgetLimits(buildDirectEnv({ DAILY_EMAIL_BUDGET_AUTH: '999', DAILY_EMAIL_BUDGET_ALERT: '999' }))).toEqual({
       auth: 15,

@@ -17,7 +17,7 @@ flowchart TD
     Worker -->|"ctx.waitUntil 入队"| Queue["Cloudflare Queue<br/>gold-price-alerts (+ DLQ)"]
     Cron["Worker Cron<br/>*/10 * * * * 恢复租约/补队/对账"] --> Worker
     Queue -->|"低并发租约消费"| Worker
-    Worker -->|"原生 fetch + Idempotency-Key"| Resend["Resend API<br/>notification@gold-price.tyler4400.com"]
+    Worker -->|"原生 fetch + Idempotency-Key"| Resend["Resend API<br/>notification@daily-gold.tyler4400.com"]
     Resend -->|"Svix 验签 POST /api/webhooks/resend"| Worker
     Page["浏览器 React 行情页 & /alert/* 落地页"] -->|"同源 HTTPS API + Turnstile"| Worker
     D1 --> Worker
@@ -35,7 +35,7 @@ flowchart TD
 - `wrangler.toml` / `wrangler.preview-migrations.toml`：顶层为生产环境（正式 D1、Queue、Cron、自定义域名）；`[env.local]` 绑定全零占位本地 D1 与显式 `crons = []`；`[previews]` 绑定共享测试库 `test`（`gold_price_migrations`）并显式关闭发信；`wrangler.preview-migrations.toml` 专用于向 Preview `test` 库执行远端迁移。
 - `.github/workflows/`：`scrape.yml` 定时抓取/手动补跑、`keepalive.yml` API 保活、`ci.yml` 质量检查。
 
-静态资源路由配置参考 [Cloudflare Assets 配置说明](https://developers.cloudflare.com/workers/static-assets/binding/)；`/api`、`/api/*`、`/healthz` 先交给 Worker，避免 API 被 SPA HTML 掩盖；SPA HTML 响应由 Worker 与 `public/_headers` 双重附加 `Referrer-Policy: no-referrer`。
+静态资源路由配置参考 [Cloudflare Assets 配置说明](https://developers.cloudflare.com/workers/static-assets/binding/)；`/api`、`/api/*`、`/healthz` 先交给 Worker，避免 API 被 SPA HTML 掩盖；`/alert/*` 落地页与 API 响应附加 `Referrer-Policy: no-referrer`，首页 `/` 保持 `Referrer-Policy: strict-origin-when-cross-origin` 以兼容 Cloudflare Turnstile 来源校验。
 
 ## 数据模型（阶段③ + 阶段⑥，共六张表）
 

@@ -127,11 +127,11 @@ Keepalive 使用 GitHub 自动提供的工作流 token，通过 `github.rest.act
 - Turnstile Widget：`gold-price`（Managed，已绑定 `daily-gold.tyler4400.com` 与 `gold-price.tyler4400g.workers.dev`，Site Key 已写入 `wrangler.toml`）
 
 ### 7.2 维护者按序执行的线上准备
-1. **在 Resend 控制台添加并验证子域名 `gold-price.tyler4400.com`**（与顶级域名 `tyler4400.com` 隔离信誉）：
-   - 按 Resend 提示在 Cloudflare DNS 添加 `send.gold-price.tyler4400.com`（MX/SPF，CNAME 须灰云 `DNS Only`）与 `resend._domainkey.gold-price.tyler4400.com`（DKIM TXT）；
+1. **在 Resend 控制台添加并验证子域名 `daily-gold.tyler4400.com`**（与顶级域名 `tyler4400.com` 隔离信誉）：
+   - 按 Resend 提示在 Cloudflare DNS 添加 `send.daily-gold.tyler4400.com` / `rsend.daily-gold.tyler4400.com`（MX/SPF/CNAME 须灰云 `DNS Only`）与 `resend._domainkey.daily-gold.tyler4400.com`（DKIM TXT）；
    - **切勿开启 Resend Receiving / Inbound**，并保持**关闭 Open/Click Tracking**；
-   - 建议在 Cloudflare DNS 追加 `_dmarc.gold-price.tyler4400.com` TXT：`v=DMARC1; p=none;`；
-   - 创建仅限 `gold-price.tyler4400.com` 且权限为 **Sending access** 的 API Key；
+   - 建议在 Cloudflare DNS 追加 `_dmarc.daily-gold.tyler4400.com` TXT：`v=DMARC1; p=none;`；
+   - 创建仅限 `daily-gold.tyler4400.com` 且权限为 **Sending access** 的 API Key；
    - 在 Resend → Webhooks 创建 Endpoint：`https://daily-gold.tyler4400.com/api/webhooks/resend`，勾选 `email.sent`、`email.delivered`、`email.delivery_delayed`、`email.bounced`、`email.complained`、`email.failed`、`email.suppressed`，复制 Signing Secret（`whsec_...`）。
 2. **先执行远端 D1 迁移**（生产库 `gold-price` 与预览用测试库 `test` 分开执行，**生产库 `0002_alert_delivery.sql` 必须在合并到 `main` 前完成**）：
    ```bash
