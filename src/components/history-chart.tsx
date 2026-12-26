@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ChartNoAxesCombined } from "lucide-react";
-import { Card } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
+import { Card } from "@astryxdesign/core/Card";
+import { SegmentedControl } from "@astryxdesign/core/SegmentedControl";
+import { SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Loading, RequestError } from "@/components/market-status";
 import { MarketSummary, type QuoteTableProps } from "@/components/quotes";
 import type { LegendSelection } from "@/lib/chart";
@@ -71,7 +72,7 @@ function Plot({
         />
       )}
       <div
-        className="history-plot"
+        className="ax-history-plot"
         ref={container}
         role="img"
         aria-label="全部品种历史金价折线图，点击图例可显示或隐藏品种；详细日期和价格见下方数据明细。"
@@ -98,31 +99,22 @@ export function HistoryChart(props: QuoteTableProps) {
     ) ?? [];
   const names = new Map(items.map((item) => [item.key, item.name]));
   return (
-    <Card className="history-card">
-      <div className="section-heading">
+    <Card elevation="low" className="ax-history-card">
+      <div className="ax-section-head">
         <div>
           <h2>历史走势</h2>
           <p>全部品种默认显示 · 点击图例可隐藏或显示，再次点击恢复</p>
         </div>
       </div>
-      <div className="chart-toolbar">
-        <span className="text-xs text-muted-foreground">单位：元/克</span>
-        <div className="range-controls" role="group" aria-label="历史时间范围">
-          {(Object.entries(ranges) as [Range, string][]).map(
-            ([value, label]) => (
-              <Button
-                key={value}
-                variant="ghost"
-                aria-pressed={range === value}
-                onClick={() => setRange(value)}
-              >
-                {label}
-              </Button>
-            ),
-          )}
-        </div>
+      <div className="ax-chart-toolbar">
+        <span className="ax-muted ax-small">单位：元/克</span>
+        <SegmentedControl label="历史时间范围" value={range} onChange={(value) => setRange(value as Range)}>
+          {(Object.entries(ranges) as [Range, string][]).map(([value, label]) => (
+            <SegmentedControlItem key={value} value={value} label={label} />
+          ))}
+        </SegmentedControl>
       </div>
-      <div className="chart-content" aria-busy={result.loading}>
+      <div className="ax-chart-content" aria-busy={result.loading}>
         {result.loading && <Loading>正在加载历史报价…</Loading>}
         {(result.error || mismatched) && (
           <RequestError
@@ -132,23 +124,23 @@ export function HistoryChart(props: QuoteTableProps) {
         )}
         {!result.loading && !mismatched && history && (
           <>
-            <p className="history-summary">
+            <p className="ax-history-summary">
               查询区间：{history.from} — {history.to} · 北京时间
             </p>
             {points.length ? (
               <>
                 <Plot history={history} selected={selected.current} />
-                <p className="history-summary">
+                <p className="ax-history-summary">
                   本区间共 {points.length} 个有效数据点 ·
                   本区间最早数据日期：{points[0]?.date}
                   {points.length === 1
                     ? " · 目前仅有一个数据点，尚不足以形成走势。"
                     : ""}
                 </p>
-                <details className="history-details">
+                <details className="ax-history-details">
                   <summary>查看数据明细</summary>
-                  <div className="history-data-scroll">
-                    <table>
+                  <div className="ax-table-wrap ax-history-scroll">
+                    <table className="ax-table">
                       <thead>
                         <tr>
                           <th scope="col">品种</th>
@@ -170,10 +162,10 @@ export function HistoryChart(props: QuoteTableProps) {
                 </details>
               </>
             ) : (
-              <div className="empty-history">
+              <div className="ax-empty-history">
                 <ChartNoAxesCombined
                   aria-hidden="true"
-                  className="size-7 text-muted-foreground"
+                  className="ax-empty-icon"
                 />
                 <p>所选区间尚无已采集数据</p>
                 <p>可以切换更长区间查看；不会补造历史报价。</p>
@@ -182,7 +174,7 @@ export function HistoryChart(props: QuoteTableProps) {
           </>
         )}
       </div>
-      <p className="chart-note">
+      <p className="ax-note">
         只绘制已采集日的报价，缺失日期不补点、不补零；连线仅帮助观察变化，不代表连续实测行情。
       </p>
       <MarketSummary {...props} />

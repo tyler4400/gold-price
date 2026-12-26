@@ -1,38 +1,56 @@
-// Simplified from one-ip's shadcn/ui button; see README for attribution.
-import type { ComponentProps } from "react";
-import { Slot } from "@radix-ui/react-slot";
-import { cva, type VariantProps } from "class-variance-authority";
-import { cn } from "@/lib/utils";
+import { Children, cloneElement, isValidElement, type ComponentProps, type ReactElement, type ReactNode } from "react";
+import { Button as AstryxButton } from "@astryxdesign/core/Button";
 
-const buttonVariants = cva(
-  "inline-flex shrink-0 items-center justify-center gap-2 rounded-lg text-sm font-medium outline-none transition-colors disabled:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
-  {
-    variants: {
-      variant: {
-        default: "button-primary",
-        outline: "button-outline",
-        ghost: "button-ghost",
-      },
-      size: { default: "h-9 px-4", icon: "size-9", "icon-sm": "size-9" },
-    },
-    defaultVariants: { variant: "default", size: "default" },
-  },
-);
+type Props = ComponentProps<"button"> & {
+  variant?: "default" | "outline" | "ghost";
+  size?: "default" | "icon" | "icon-sm";
+  asChild?: boolean;
+};
 
-export function Button({
-  className,
-  variant,
-  size,
-  asChild = false,
-  ...props
-}: ComponentProps<"button"> &
-  VariantProps<typeof buttonVariants> & { asChild?: boolean }) {
-  const Component = asChild ? Slot : "button";
+function splitChildren(children: ReactNode) {
+  let label = "";
+  let icon: ReactNode;
+  Children.forEach(children, (child) => {
+    if (typeof child === "string" || typeof child === "number") label += String(child);
+    else if (isValidElement(child) && !icon) icon = child;
+  });
+  return { label: label.trim(), icon };
+}
+
+export function Button({ className, variant = "default", size = "default", asChild = false, children, disabled, type, ...props }: Props) {
+  if (asChild && isValidElement(children)) {
+    const child = children as ReactElement<{ className?: string; children?: ReactNode }>;
+    const { label, icon } = splitChildren(child.props.children);
+    const href = (child.props as { href?: string }).href;
+    if (href && label) {
+      return (
+        <AstryxButton
+          label={label}
+          icon={icon}
+          href={href}
+          target={(child.props as { target?: string }).target}
+          rel={(child.props as { rel?: string }).rel}
+          variant={variant === "default" ? "primary" : variant === "outline" ? "secondary" : "ghost"}
+          className={className}
+          aria-label={(child.props as { "aria-label"?: string })["aria-label"]}
+        />
+      );
+    }
+    return cloneElement(child, { className: [child.props.className, className, "astryx-link-button"].filter(Boolean).join(" ") });
+  }
+  const { label, icon } = splitChildren(children);
+  const ariaLabel = props["aria-label"];
   return (
-    <Component
-      data-slot="button"
-      className={cn(buttonVariants({ variant, size, className }))}
+    <AstryxButton
       {...props}
+      type={type === "submit" || type === "reset" ? type : "button"}
+      label={label || ariaLabel || "按钮"}
+      icon={icon}
+      isIconOnly={!label && Boolean(icon)}
+      isDisabled={disabled}
+      variant={variant === "default" ? "primary" : variant === "outline" ? "secondary" : "ghost"}
+      size={size === "default" ? "md" : "sm"}
+      className={className}
     />
   );
 }

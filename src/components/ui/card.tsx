@@ -1,56 +1,22 @@
-// Simplified from one-ip's shadcn/ui card; see README for attribution.
 import type { ComponentProps } from "react";
-import { cn } from "@/lib/utils";
+import { Card as AstryxCard } from "@astryxdesign/core/Card";
 
-export function Card({ className, ...props }: ComponentProps<"div">) {
+export function Card({ className, children, ...props }: ComponentProps<"div">) {
   return (
-    <div
-      data-slot="card"
-      className={cn(
-        "rounded-xl border border-border bg-card text-card-foreground",
-        className,
-      )}
-      {...props}
-    />
+    <AstryxCard className={className} {...props}>
+      {children}
+    </AstryxCard>
   );
 }
-
 export function CardHeader({ className, ...props }: ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="card-header"
-      className={cn("space-y-2 p-6", className)}
-      {...props}
-    />
-  );
+  return <div className={className} {...props} />;
 }
-
 export function CardTitle({ className, ...props }: ComponentProps<"h2">) {
-  return (
-    <h2
-      data-slot="card-title"
-      className={cn("text-base font-semibold", className)}
-      {...props}
-    />
-  );
+  return <h2 className={className} {...props} />;
 }
-
 export function CardDescription({ className, ...props }: ComponentProps<"p">) {
-  return (
-    <p
-      data-slot="card-description"
-      className={cn("text-sm text-muted-foreground", className)}
-      {...props}
-    />
-  );
+  return <p className={className} {...props} />;
 }
-
 export function CardContent({ className, ...props }: ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="card-content"
-      className={cn("px-6 pb-6", className)}
-      {...props}
-    />
-  );
+  return <div className={className} {...props} />;
 }

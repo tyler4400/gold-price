@@ -32,7 +32,10 @@
     "preview:snapshot": "node scripts/preview-snapshot.ts"
   },
   "dependencies": {
+    "@astryxdesign/core": "0.7.36",
+    "@astryxdesign/theme-butter": "0.7.36",
     "@radix-ui/react-slot": "^1.2.3",
+    "@stylexjs/stylex": "0.19.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "echarts": "^6.1.0",
@@ -42,6 +45,7 @@
     "tailwind-merge": "^3.3.1"
   },
   "devDependencies": {
+    "@astryxdesign/cli": "0.7.36",
     "@cloudflare/workers-types": "^5.20261110.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/node": "^24.0.0",

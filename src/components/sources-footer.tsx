@@ -15,7 +15,7 @@ const sources = [
 ];
 export function SourcesFooter() {
   return (
-    <footer className="sources-footer">
+    <footer className="ax-footer">
       <h2>数据来源与说明</h2>
       <ul>
         {sources.map(([name, url]) => (
@@ -37,8 +37,8 @@ export function SourcesFooter() {
         各项显示自身有效报价日期，非今日报价会单独标注；部分来源未注明日期时使用抓取日。当前非实时行情，数据可能延迟、缺失或出错，仅供信息参考，不构成投资建议或成交承诺。饰品挂牌价可能不含工费，请以来源与门店实际报价为准。
       </p>
       <p>数据版权归原权利人所有。来源链接不代表已获得商业转载许可。</p>
-      <div className="footer-bottom">
-        <span className="footer-brand">
+      <div className="ax-footer-bottom">
+        <span className="ax-footer-brand">
           <img src="/logo.svg" width="20" height="20" alt="" />
           每日金价 · 公开金价，每日记录
         </span>
