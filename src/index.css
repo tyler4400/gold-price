@@ -1,4 +1,6 @@
-@import "tailwindcss";
+@import "tailwindcss/theme.css";
+@import "tailwindcss/utilities.css";
+/* No Tailwind preflight: its *{padding:0} reset overrides Astryx StyleX component padding. */
 @custom-variant dark (&:is(.dark *));
 
 :root{
